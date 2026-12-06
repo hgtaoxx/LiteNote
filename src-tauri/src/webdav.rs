@@ -36,7 +36,7 @@ const DEFAULT_REMOTE_PATH: &str = "/Yijian/litenote.json";
 /// 实测新增/删除都在几秒内传到云端），定时器只是**兜底**——用来接住「另一台设备改了、
 /// 本机一直没动」这种情况。所以间隔可以放宽，不必跟得那么紧。
 const SYNC_POLL_INTERVAL_SECS: u64 = 3600;
-const SYNC_FILE_VERSION: u32 = 3;
+const SYNC_FILE_VERSION: u32 = 4;
 const UNCATEGORIZED_CATEGORY_ID: &str = "uncategorized";
 
 /// 简单加密密钥派生：基于固定 salt + 应用标识（设备级弱密钥，仅防明文泄漏）
@@ -82,6 +82,10 @@ struct TodoItemSync {
     create_time: i64,
     #[serde(default)]
     completed_time: i64,
+    /// 备忘标记：1 类条目没有完成态，也不参与待办的计数与提醒。
+    /// `serde(default)` 让 v3 及更早的快照读进来仍然是待办。
+    #[serde(default)]
+    is_memo: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -265,6 +269,14 @@ fn ensure_category_sync_schema(conn: &Connection) -> Result<(), String> {
     if has_todos && !column_exists(conn, "todos", "category_id")? {
         conn.execute(
             "ALTER TABLE todos ADD COLUMN category_id TEXT NOT NULL DEFAULT 'uncategorized'",
+            [],
+        )
+        .map_err(|e| format!("升级待办表失败: {e}"))?;
+    }
+    if has_todos && !column_exists(conn, "todos", "is_memo")? {
+        // 备忘标记：云端快照要靠它把备忘和待办分开，老库先补列再读
+        conn.execute(
+            "ALTER TABLE todos ADD COLUMN is_memo INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|e| format!("升级待办表失败: {e}"))?;
@@ -552,7 +564,7 @@ fn read_local_todos<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<TodoItemSync>,
         .prepare(
             "SELECT id, text, completed, pinned, sort_order, color_id, due_date, reminded, \
              is_recurring, recurrence_type, recurrence_config, update_time, create_time, completed_time, \
-             deleted, category_id \
+             deleted, category_id, is_memo \
              FROM todos",
         )
         .map_err(|e| format!("查询待办失败: {e}"))?;
@@ -580,6 +592,7 @@ fn read_local_todos<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<TodoItemSync>,
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| UNCATEGORIZED_CATEGORY_ID.to_string()),
                 ),
+                is_memo: row.get::<_, i64>(16)? != 0,
             })
         })
         .map_err(|e| format!("读取待办失败: {e}"))?;
@@ -594,6 +607,8 @@ const SYNCABLE_SETTING_KEYS: &[&str] = &[
     "weekCalendarCollapsed",
     "contentFontSize",
     "contentFontFamily",
+    "memoFontSize",
+    "memoFontFamily",
     "importanceMarkerStyle",
     "tagsEnabled",
     "panelOpacity",
@@ -620,7 +635,7 @@ fn normalize_setting(key: &str, value: &str) -> Option<String> {
         | "importanceMarkerStyle" | "tagsEnabled" => {
             serde_json::from_str::<bool>(value).ok().map(|v| v.to_string())
         }
-        "contentFontSize" => {
+        "contentFontSize" | "memoFontSize" => {
             let n = value.parse::<f64>().ok()?;
             ((12.0..=17.0).contains(&n) && (n * 2.0).fract() == 0.0)
                 .then(|| n.to_string())
@@ -631,13 +646,14 @@ fn normalize_setting(key: &str, value: &str) -> Option<String> {
         }
         "fullWindowWidth" => {
             let n = value.parse::<f64>().ok()?;
-            ((200.0..=720.0).contains(&n) && n.fract() == 0.0).then(|| format!("{}", n as i64))
+            // 下限与前端 MIN_PANEL_WIDTH 一致：比这更窄，筛选行就要叠字了
+            ((320.0..=720.0).contains(&n) && n.fract() == 0.0).then(|| format!("{}", n as i64))
         }
         "fullWindowHeight" => {
             let n = value.parse::<f64>().ok()?;
             ((300.0..=1240.0).contains(&n) && n.fract() == 0.0).then(|| format!("{}", n as i64))
         }
-        "contentFontFamily" => {
+        "contentFontFamily" | "memoFontFamily" => {
             matches!(value, "system" | "hei" | "song" | "kai" | "mono").then(|| value.to_string())
         }
         "localeMode" => matches!(value, "system" | "zh-CN" | "en").then(|| value.to_string()),
@@ -761,6 +777,8 @@ fn overwrite_local_snapshot<R: Runtime>(app: &AppHandle<R>, sync: &SyncFile) -> 
         .transaction()
         .map_err(|e| format!("开始恢复事务失败: {e}"))?;
 
+    // 桌面便笺的开关是本机状态、不在快照里：清空重灌前先记住，灌完贴回去
+    let pinned_notes = crate::desk_notes::pinned_ids(&tx);
     tx.execute("DELETE FROM todos", [])
         .map_err(|e| format!("清空本地数据失败: {e}"))?;
     tx.execute("DELETE FROM categories", [])
@@ -806,15 +824,15 @@ fn overwrite_local_snapshot<R: Runtime>(app: &AppHandle<R>, sync: &SyncFile) -> 
             .unwrap_or_else(|| UNCATEGORIZED_CATEGORY_ID.to_string());
         tx.execute(
             "INSERT INTO todos \
-             (id, text, category_id, completed, pinned, sort_order, color_id, due_date, reminded, is_recurring, recurrence_type, recurrence_config, update_time, create_time, completed_time, deleted) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+             (id, text, category_id, completed, pinned, sort_order, color_id, due_date, reminded, is_recurring, recurrence_type, recurrence_config, update_time, create_time, completed_time, deleted, is_memo) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) \
              ON CONFLICT(id) DO UPDATE SET \
              text=excluded.text, category_id=excluded.category_id, completed=excluded.completed, pinned=excluded.pinned, \
              sort_order=excluded.sort_order, color_id=excluded.color_id, due_date=excluded.due_date, reminded=excluded.reminded, \
              is_recurring=excluded.is_recurring, recurrence_type=excluded.recurrence_type, \
              recurrence_config=excluded.recurrence_config, update_time=excluded.update_time, \
              create_time=excluded.create_time, completed_time=excluded.completed_time, \
-             deleted=excluded.deleted",
+             deleted=excluded.deleted, is_memo=excluded.is_memo",
             rusqlite::params![
                 item.id,
                 item.text,
@@ -832,6 +850,7 @@ fn overwrite_local_snapshot<R: Runtime>(app: &AppHandle<R>, sync: &SyncFile) -> 
                 item.create_time,
                 item.completed_time,
                 item.deleted,
+                item.is_memo,
             ],
         )
         .map_err(|e| format!("写入待办失败: {e}"))?;
@@ -845,6 +864,8 @@ fn overwrite_local_snapshot<R: Runtime>(app: &AppHandle<R>, sync: &SyncFile) -> 
         rusqlite::params![UNCATEGORIZED_CATEGORY_ID],
     )
     .map_err(|e| format!("修复待办分类引用失败: {e}"))?;
+
+    crate::desk_notes::restore_pinned(&tx, &pinned_notes);
     tx.execute(
         "DELETE FROM categories WHERE deleted = 1 AND update_time < ?1",
         rusqlite::params![category_tombstone_cutoff()],
@@ -1494,6 +1515,7 @@ mod tests {
             create_time: 1,
             completed_time: 0,
             deleted: false,
+            is_memo: false,
         }
     }
 
@@ -1663,6 +1685,24 @@ mod tests {
         let mut second = first.clone();
         second[0].sort_order = 1.5;
         assert_ne!(fingerprint(&first, &[], &[]), fingerprint(&second, &[], &[]));
+    }
+
+    #[test]
+    fn fingerprint_changes_when_only_the_memo_flag_changes() {
+        // 同一条内容，标成备忘和标成待办必须是两份数据，否则同步会把备忘盖回待办
+        let todos = vec![todo("a", 10, 1.0)];
+        let mut as_memo = todos.clone();
+        as_memo[0].is_memo = true;
+        assert_ne!(fingerprint(&todos, &[], &[]), fingerprint(&as_memo, &[], &[]));
+    }
+
+    #[test]
+    fn v3_snapshot_without_the_memo_field_reads_as_todo() {
+        // 老快照里没有 is_memo：必须读成「待办」，不能读失败，也不能读成备忘
+        let json = r#"{"version":3,"updated_at":10,"todos":[{"id":"a","text":"旧条目","completed":false,"update_time":10}],"settings":[]}"#;
+        let restored: SyncFile = serde_json::from_str(json).unwrap();
+        assert_eq!(restored.todos.len(), 1);
+        assert!(!restored.todos[0].is_memo);
     }
 
     #[test]

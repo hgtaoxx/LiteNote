@@ -14,6 +14,12 @@ export function computeFocusWindowHeight(width: number): number {
 export const DEFAULT_FULL_WINDOW_WIDTH = 360;
 export const DEFAULT_FULL_WINDOW_HEIGHT = 620;
 
+/**
+ * 面板最小宽度。筛选行要同时装下「标签按钮 52px + 进行中｜已完成 + 备忘按钮 52px」，
+ * 再窄就会叠字或者让按钮文字换行，所以窗口配置和恢复旧尺寸都以这个值兜底。
+ */
+export const MIN_PANEL_WIDTH = 320;
+
 /** 完整模式合理上限（用于修复 Retina 下误存物理像素导致的膨胀） */
 export const FULL_SIZE_MAX_WIDTH = DEFAULT_FULL_WINDOW_WIDTH * 2;
 export const FULL_SIZE_MAX_HEIGHT = DEFAULT_FULL_WINDOW_HEIGHT * 2;
@@ -52,7 +58,8 @@ export function resolveStoredFullSize(
       height: DEFAULT_FULL_WINDOW_HEIGHT,
     };
   }
-  return full;
+  // 老版本存过更窄的尺寸：低于下限就抬到下限，否则筛选行会叠字
+  return { width: Math.max(MIN_PANEL_WIDTH, full.width), height: full.height };
 }
 
 export function isOversizedFullSize(size: WindowLogicalSize): boolean {

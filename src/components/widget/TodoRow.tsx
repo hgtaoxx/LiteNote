@@ -115,6 +115,8 @@ interface TodoRowProps {
   onChangeText: (text: string) => void;
   onEndEdit: () => void;
   onToggleCompleted: () => void;
+  /** 钉到桌面 / 从桌面取下（行右上角那颗图钉） */
+  onToggleDesk?: () => void;
 }
 
 export function TodoRow(props: TodoRowProps) {
@@ -269,6 +271,7 @@ function ManagementTodoRow({
   sorting = false,
   importanceMarkerStyle,
   category,
+  onToggleDesk,
 }: Omit<TodoRowProps, "focusMode">) {
   const dotStyle = importanceMarkerStyle
     ? COLOR_DOT_STYLE.hollow
@@ -411,7 +414,7 @@ function ManagementTodoRow({
           那 4px 是隐形的第三方来源，导致内容与日期的间距怎么调都偏大。
           换成 gap-x-1 只保留列间距，行间距归零，间距完全交给 marginTop 控制。
         */
-        "flex cursor-default flex-wrap items-center gap-x-1 px-2 touch-none sm:px-3 " +
+        "ln-row flex cursor-default flex-wrap items-center gap-x-1 px-2 touch-none sm:px-3 " +
         (sortable.isDragging ? "opacity-0" : "") +
         (!selected ? " hover:bg-[var(--ln-theme-surface-hover)]" : "")
       }
@@ -429,8 +432,60 @@ function ManagementTodoRow({
             : "transparent",
       }}
     >
-      {/* 循环待办：显示可点击的完成按钮（带循环角标） */}
-      {todo.isRecurring ? (
+      {/*
+        独立显示：把这一条单独摊成桌面上一张纸，叠在这一行右上角的字上方，不另占一列（用户指定）。
+        悬停这一行才现身；已经摊出去的那条一直亮着，一眼看出谁在桌上。
+      */}
+      {onToggleDesk ? (
+        <button
+          type="button"
+          data-tauri-no-drag
+          className={"ln-desk-pin" + (todo.deskPinned ? " on" : "")}
+          style={{ color: todo.deskPinned ? "var(--ln-theme-today)" : "var(--ln-theme-text-secondary)" }}
+          title={t(locale, todo.deskPinned ? "noteUnpinRow" : "menuPinDesk")}
+          aria-label={t(locale, todo.deskPinned ? "noteUnpinRow" : "menuPinDesk")}
+          aria-pressed={!!todo.deskPinned}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onToggleDesk();
+          }}
+        >
+          <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden>
+            <path
+              d="M8 1.6 10.4 6v2.2l1.6 1.4v1.3H4v-1.3L5.6 8.2V6L8 1.6Zm0 11v1.8"
+              fill={todo.deskPinned ? "currentColor" : "none"}
+              stroke="currentColor"
+              strokeWidth="1.3"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      ) : null}
+      {/*
+        备忘：完成框换成一条分类色块（占位宽度与完成框一致，行高与正文起点都不变）。
+        靠左放而不是居中：左缘那列色块离这条只有 13px，居中会空出 20px 像两回事。
+      */}
+      {todo.isMemo ? (
+        <span
+          aria-hidden
+          data-tauri-no-drag
+          className="flex h-6 w-6 shrink-0 items-center justify-start pl-[4px]"
+        >
+          <span
+            style={{
+              width: 4,
+              height: 18,
+              borderRadius: 2,
+              background:
+                category && category.bg && category.bg !== "none"
+                  ? category.bg
+                  : "var(--ln-theme-border)",
+            }}
+          />
+        </span>
+      ) : todo.isRecurring ? (
         <button
           type="button"
           data-tauri-no-drag
@@ -534,7 +589,7 @@ function ManagementTodoRow({
               style={{
                 color: "var(--ln-theme-text)",
                 ...TODO_TEXT_STYLE,
-                ...(importanceMarkerStyle ? todoImportanceWash(todo.colorId) : {}),
+                ...(importanceMarkerStyle && !todo.isMemo ? todoImportanceWash(todo.colorId) : {}),
               }}
             >
               {todo.text || (locale === "zh-CN" ? "（空）" : "(empty)")}
@@ -625,8 +680,8 @@ function ManagementTodoRow({
               · 进行中 —— 创建时间
               · 已完成 —— 「开始时间～完成时间」合成一段（同一天时后面只留时刻）
           */}
-          {/* 标签名放在日期同一行的前面，底色与标签按钮、管理面板同一取色 */}
-          {category ? (
+          {/* 标签名放在日期同一行的前面，底色与标签按钮、管理面板同一取色（备忘走左缘色块，不叠这套） */}
+          {category && !todo.isMemo ? (
             <span
               className="max-w-[55px] shrink-0 truncate"
               style={{

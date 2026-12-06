@@ -44,6 +44,11 @@ interface SettingsModalProps {
   /** 内容（待办正文）字体 */
   contentFontFamily: ContentFontId;
   onSetContentFontFamily: (v: ContentFontId) => void;
+  /** 备忘正文字号 / 字体：与待办各存一份，面板上的切换决定这两项改谁 */
+  memoFontSize: number;
+  onSetMemoFontSize: (v: number) => void;
+  memoFontFamily: ContentFontId;
+  onSetMemoFontFamily: (v: ContentFontId) => void;
   /** true：六字渐变；false：旧式彩色圆点 */
   importanceMarkerStyle: boolean;
   onSetImportanceMarkerStyle: (v: boolean) => void;
@@ -393,7 +398,8 @@ function AboutTab({ locale }: { locale: Locale }) {
       >
         {mk("settingsTabShortcuts")}
       </h3>
-      <div className="space-y-2.5">
+      {/* 行距减半：原来是 space-y-2.5（10px） */}
+      <div className="space-y-[5px]">
         <EditableShortcutRow
           label={mk("shortcutHideWindow")}
           shortcutKey="shortcutToggleWindow"
@@ -421,6 +427,14 @@ function AboutTab({ locale }: { locale: Locale }) {
         <EditableShortcutRow
           label={mk("shortcutDesktopPin")}
           shortcutKey="shortcutDesktopPin"
+          notSetText={mk("shortcutNotSet")}
+          pressKeysText={mk("shortcutPressKeys")}
+          conflictText={mk("shortcutConflict")}
+          clearLabel={mk("shortcutClear")}
+        />
+        <EditableShortcutRow
+          label={mk("shortcutNotesUnlock")}
+          shortcutKey="shortcutNotesUnlock"
           notSetText={mk("shortcutNotSet")}
           pressKeysText={mk("shortcutPressKeys")}
           conflictText={mk("shortcutConflict")}
@@ -558,6 +572,8 @@ function EditableShortcutRow({
             "shortcutToggleWindow",
             "shortcutFocusMode",
             "shortcutWindowLock",
+            "shortcutDesktopPin",
+            "shortcutNotesUnlock",
           ] as ShortcutKey[]
         ).some((k) => k !== shortcutKey && state[k] === shortcut);
         if (conflict) {
@@ -953,6 +969,10 @@ export function SettingsModal({
   onSetContentFontSize,
   contentFontFamily,
   onSetContentFontFamily,
+  memoFontSize,
+  onSetMemoFontSize,
+  memoFontFamily,
+  onSetMemoFontFamily,
   importanceMarkerStyle,
   onSetImportanceMarkerStyle,
   tagsEnabled,
@@ -962,6 +982,8 @@ export function SettingsModal({
   const mk = (key: MessageKey) => t(locale, key);
   const overlayRef = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<SettingsTab>("general");
+  /** 字体那两项现在改谁：待办正文还是备忘正文 */
+  const [fontTarget, setFontTarget] = useState<"todo" | "memo">("todo");
 
   // ESC 关闭
   useEffect(() => {
@@ -1188,21 +1210,45 @@ export function SettingsModal({
         {/* 分隔线 */}
         <div className="my-3" style={{ borderTop: `1px solid var(--ln-theme-border-light)` }} />
 
-        {/* 内容字体：每个选项用它自己的字体渲染，方便直接预览效果 */}
+        {/*
+          待办与备忘各一套字体字号。这颗写的就是当前改的那一套，点一下切到另一套，
+          下面「内容字体 / 内容字号」两项跟着换 —— 不再单独占一行。
+        */}
         <section className="mb-3">
-          <CustomSelect
-            label={mk("contentFontFamilyLabel")}
-            value={contentFontFamily}
-            onChange={onSetContentFontFamily}
-            options={CONTENT_FONT_IDS.map((id) => ({
-              value: id,
-              label: mk(FONT_LABEL_KEYS[id]),
-              style: { fontFamily: resolveContentFontStack(id) },
-            }))}
-          />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              title={mk("fontTargetHint")}
+              onClick={() =>
+                setFontTarget(fontTarget === "todo" ? "memo" : "todo")
+              }
+              className="shrink-0 rounded-[6px] border px-2 py-[3px] font-bold leading-tight"
+              style={{
+                fontSize: 12,
+                borderColor: "var(--ln-theme-border)",
+                background: "var(--ln-theme-surface-active)",
+                color: "var(--ln-theme-text)",
+              }}
+            >
+              {mk(fontTarget === "todo" ? "fontTargetTodo" : "fontTargetMemo")}
+            </button>
+            <div className="min-w-0 flex-1">
+              {/* 内容字体：每个选项用它自己的字体渲染，方便直接预览效果 */}
+              <CustomSelect
+                label={mk("contentFontFamilyLabel")}
+                value={fontTarget === "memo" ? memoFontFamily : contentFontFamily}
+                onChange={fontTarget === "memo" ? onSetMemoFontFamily : onSetContentFontFamily}
+                options={CONTENT_FONT_IDS.map((id) => ({
+                  value: id,
+                  label: mk(FONT_LABEL_KEYS[id]),
+                  style: { fontFamily: resolveContentFontStack(id) },
+                }))}
+              />
+            </div>
+          </div>
         </section>
 
-        {/* 内容字号：只影响待办正文，界面其它字体 / 字号一律不变 */}
+        {/* 内容字号：只影响当前选中的一档（待办 / 备忘）正文，界面其它字体 / 字号一律不变 */}
         <section>
           <div className="flex items-center gap-2">
             <span
@@ -1216,8 +1262,12 @@ export function SettingsModal({
               min={CONTENT_FONT_SIZE_MIN}
               max={CONTENT_FONT_SIZE_MAX}
               step={0.5}
-              value={contentFontSize}
-              onChange={(e) => onSetContentFontSize(Number(e.target.value))}
+              value={fontTarget === "memo" ? memoFontSize : contentFontSize}
+              onChange={(e) =>
+                (fontTarget === "memo" ? onSetMemoFontSize : onSetContentFontSize)(
+                  Number(e.target.value),
+                )
+              }
               className="flex-1 h-4 rounded-full appearance-none cursor-pointer bg-transparent"
               style={{
                 WebkitAppearance: "none",
@@ -1231,7 +1281,7 @@ export function SettingsModal({
               className="text-xs w-9 text-right shrink-0"
               style={{ color: "var(--ln-theme-text-secondary)" }}
             >
-              {contentFontSize}px
+              {fontTarget === "memo" ? memoFontSize : contentFontSize}px
             </span>
           </div>
         </section>

@@ -72,4 +72,14 @@ export interface TodoItem {
   recurrenceType: RecurrenceType;
   /** 循环规则 JSON 配置 */
   recurrenceConfig: string;
+  /**
+   * true = 这是一条备忘：没有完成框、不参与归档与提醒，只显示正文、添加时间和分类色块。
+   * 与待办同表同分类，靠这一列分开。
+   */
+  isMemo: boolean;
+  /**
+   * true = 这条在桌面上占一张便笺纸（一张纸一个独立窗口）。
+   * 只存这个开关；纸摆在哪、多大在 desk_note_geom 表里，且不进云同步。
+   */
+  deskPinned: boolean;
 }

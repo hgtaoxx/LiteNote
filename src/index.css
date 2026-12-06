@@ -118,3 +118,50 @@ html.ln-reminder #root {
   background: transparent !important;
   overflow: hidden;
 }
+
+/* ══════════════════════════════════════════════════
+   桌面便笺：一张纸一个窗口。纸色由组件铺满整窗，
+   这里只把圆角压平、并把首帧底色给成默认纸黄，免得白闪一下。
+   ══════════════════════════════════════════════════ */
+html.ln-note,
+html.ln-note body,
+html.ln-note #root {
+  border-radius: 0 !important;
+  background-color: #fff7ae !important;
+  overflow: hidden;
+}
+
+/* ══════════════════════════════════════════════════
+   行右上角的「钉到桌面」图钉：叠在词条上方，不另占一列。
+   悬停这一行才现身；已经钉在桌上的那条一直亮着。
+   ══════════════════════════════════════════════════ */
+.ln-row {
+  position: relative;
+}
+.ln-desk-pin {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  z-index: 3;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  padding: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.ln-row:hover .ln-desk-pin {
+  opacity: 0.72;
+}
+.ln-desk-pin.on {
+  opacity: 0.95;
+}
+.ln-row:hover .ln-desk-pin.on {
+  opacity: 1;
+}

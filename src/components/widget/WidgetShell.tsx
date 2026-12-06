@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { cursorPosition, currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   DndContext,
@@ -27,9 +28,12 @@ import { useCategoryStore } from "@/stores/categoryStore";
 import { UNCATEGORIZED_CATEGORY_ID } from "@/types/todo";
 import type { TodoColorId } from "@/types/todo";
 import { generateExportContent, saveTxt } from "@/lib/exportTodos";
+import { parseTodoTxt, planImport } from "@/lib/importTodos";
+import { insertTodo, loadDeletedTodoIds, updateTodo } from "@/lib/db";
 import { ClockSection } from "./ClockSection";
 import { CategoryManagerModal } from "./CategoryManagerModal";
 import { CategoryBadge } from "./CategoryBadge";
+import { TagColorRail } from "./TagColorRail";
 import { ALL_CATEGORY_ID, swatchColors } from "@/lib/categoryColors";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DatePicker } from "./DatePicker";
@@ -71,6 +75,10 @@ export function WidgetShell() {
   const setContentFontSize = useSettingsStore((s) => s.setContentFontSize);
   const contentFontFamily = useSettingsStore((s) => s.contentFontFamily);
   const setContentFontFamily = useSettingsStore((s) => s.setContentFontFamily);
+  const memoFontSize = useSettingsStore((s) => s.memoFontSize);
+  const setMemoFontSize = useSettingsStore((s) => s.setMemoFontSize);
+  const memoFontFamily = useSettingsStore((s) => s.memoFontFamily);
+  const setMemoFontFamily = useSettingsStore((s) => s.setMemoFontFamily);
   const importanceMarkerStyle = useSettingsStore((s) => s.importanceMarkerStyle);
   const setImportanceMarkerStyle = useSettingsStore((s) => s.setImportanceMarkerStyle);
   const tagsEnabled = useSettingsStore((s) => s.tagsEnabled);
@@ -94,6 +102,7 @@ export function WidgetShell() {
   const shortcutFocusMode = useSettingsStore((s) => s.shortcutFocusMode);
   const shortcutWindowLock = useSettingsStore((s) => s.shortcutWindowLock);
   const shortcutDesktopPin = useSettingsStore((s) => s.shortcutDesktopPin);
+  const shortcutNotesUnlock = useSettingsStore((s) => s.shortcutNotesUnlock);
   const settingsInitialized = useSettingsStore((s) => s.initialized);
   const webdavEnabled = useSettingsStore((s) => s.webdavEnabled);
   const lastSettingsError = useSettingsStore((s) => s.lastError);
@@ -103,6 +112,7 @@ export function WidgetShell() {
   const lastTodoSuccess = useTodoStore((s) => s.lastSuccess);
   const clearTodoSuccess = useTodoStore((s) => s.clearSuccess);
   const setTodoSuccess = useTodoStore((s) => s.setSuccess);
+  const setTodoError = useTodoStore((s) => s.setError);
   const reloadFromDb = useTodoStore((s) => s.reloadFromDb);
   /** 列表是否已从数据库加载过；自动同步用它区分「加载完成」与「用户改动」 */
   const todosLoaded = useTodoStore((s) => s.loaded);
@@ -124,8 +134,10 @@ export function WidgetShell() {
 
   // 周日历选中日期（null 表示不筛选）
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
-  // 待办视图筛选：进行中 / 已完成
-  const [todoView, setTodoView] = useState<"active" | "completed">("active");
+  // 待办视图筛选：进行中 / 已完成；备忘是与待办并列的第三种视图（同表不同类）
+  const [todoView, setTodoView] = useState<"active" | "completed" | "memo">("active");
+  /** 进备忘前看的是哪一段，退出备忘时回到它 */
+  const lastTodoView = useRef<"active" | "completed">("active");
   const [showSettings, setShowSettings] = useState(false);
   /**
    * 钉桌面是否**真的生效**（已挂到桌面层）。
@@ -223,10 +235,11 @@ export function WidgetShell() {
     toggleCompleted,
     reorderTodos,
     menuActions,
+    toggleDeskById,
   } = useWidgetActions(locale);
 
   const focusActiveTodos = useMemo(
-    () => todos.filter((t) => !t.completed),
+    () => todos.filter((t) => !t.completed && !t.isMemo),
     [todos],
   );
 
@@ -246,6 +259,7 @@ export function WidgetShell() {
 
   // 内容字号 / 内容字体下发为 CSS 变量，**只有待办正文（TodoRow）读它们**。
   // 界面其余部分（顶栏、时钟区、底部栏、设置面板）固定用默认字体与字号，不跟随。
+  // 备忘是另一对变量：TodoList 的备忘视图在自己的容器上把它们换上去。
   useEffect(() => {
     const root = document.documentElement.style;
     root.setProperty("--ln-content-font-size", `${contentFontSize}px`);
@@ -253,7 +267,12 @@ export function WidgetShell() {
       "--ln-content-font-family",
       resolveContentFontStack(contentFontFamily),
     );
-  }, [contentFontSize, contentFontFamily]);
+    root.setProperty("--ln-memo-font-size", `${memoFontSize}px`);
+    root.setProperty(
+      "--ln-memo-font-family",
+      resolveContentFontStack(memoFontFamily),
+    );
+  }, [contentFontSize, contentFontFamily, memoFontSize, memoFontFamily]);
 
   useFocusWindowSize(focusMode, settingsInitialized, windowMode.sizeLocked);
 
@@ -290,6 +309,8 @@ export function WidgetShell() {
     weekCalendarCollapsed,
     contentFontSize,
     contentFontFamily,
+    memoFontSize,
+    memoFontFamily,
     importanceMarkerStyle,
     tagsEnabled,
     panelOpacity,
@@ -307,6 +328,7 @@ export function WidgetShell() {
     shortcutFocusMode,
     shortcutWindowLock,
     shortcutDesktopPin,
+    shortcutNotesUnlock,
   });
   const lastSyncSignature = useRef<string | null>(null);
   /** 标签本身（增删改排序）也算内容变化，否则另一台设备看不到新标签 */
@@ -892,7 +914,7 @@ export function WidgetShell() {
   const railItems = useMemo(() => {
     const custom = categories.filter((c) => c.id !== UNCATEGORIZED_CATEGORY_ID && !c.system);
     const system = categories.find((c) => c.id === UNCATEGORIZED_CATEGORY_ID || c.system);
-    const activeTodos = todos.filter((x) => !x.completed);
+    const activeTodos = todos.filter((x) => !x.completed && !x.isMemo);
     const countOf = (id: string) => activeTodos.filter((x) => x.categoryId === id).length;
     return [
       { id: ALL_CATEGORY_ID, name: t(locale, "catAll"), count: activeTodos.length, kind: "all" as const, color: null },
@@ -929,6 +951,26 @@ export function WidgetShell() {
     return map;
   }, [railItems]);
 
+  /** 左缘色块列：配色就是标签按钮那一套取色 */
+  const railColors = useMemo(() => swatchColors(railItems), [railItems]);
+  /** 备忘视图的色块只数备忘，别和待办的计数混着看 */
+  const memoCountById = useMemo(() => {
+    const memos = todos.filter((x) => x.isMemo);
+    const map: Record<string, number> = { [ALL_CATEGORY_ID]: memos.length };
+    for (const item of railItems) {
+      if (item.kind === "all") continue;
+      map[item.id] = memos.filter((x) => x.categoryId === item.id).length;
+    }
+    return map;
+  }, [todos, railItems]);
+  /** 色块上悬停报的条数：备忘视图数备忘，待办视图数进行中（与标签按钮同一次序） */
+  const railCountById = useMemo(() => {
+    if (todoView === "memo") return memoCountById;
+    const map: Record<string, number> = {};
+    for (const item of railItems) map[item.id] = item.count;
+    return map;
+  }, [todoView, memoCountById, railItems]);
+
   /** 右键菜单里的可选项：自定义标签 + 未分类；标签关了就不给（菜单里整排消失） */
   const menuCategories = useMemo(() => {
     if (!tagsEnabled) return [];
@@ -945,6 +987,8 @@ export function WidgetShell() {
         : todos.filter((x) => x.categoryId === tagFilter);
     if (selectedDate === null) return byCategory;
     return byCategory.filter((t) => {
+      // 备忘没有截止时间，按日期筛选交给 TodoList 用「添加时间」判，这里不能先把它滤掉
+      if (t.isMemo) return true;
       if (t.dueDate <= 0) return false;
       return t.dueDate >= selectedDate && t.dueDate <= endOfDay(selectedDate);
     });
@@ -995,12 +1039,17 @@ export function WidgetShell() {
 
   // 添加待办时，若当前选中了日期则自动附上截止时间（当天 23:59:59）
   // 按标签筛选时，新条目直接归进当前标签；「全部」下落到未分类
+  // 备忘视图下不带截止时间（备忘没有截止这件事是定的），分类沿用当前筛选
   const handleAddWithDate = useCallback(() => {
+    if (todoView === "memo") {
+      handleAdd(undefined, tagFilter === ALL_CATEGORY_ID ? undefined : tagFilter, true);
+      return;
+    }
     handleAdd(
       selectedDate !== null ? endOfDay(selectedDate) : undefined,
       tagFilter === ALL_CATEGORY_ID ? undefined : tagFilter,
     );
-  }, [handleAdd, selectedDate, tagFilter]);
+  }, [handleAdd, selectedDate, tagFilter, todoView]);
 
   /** 管理面板里新建后直接切到该标签，用户马上能看到它在工作 */
   const handleCategoryAdd = useCallback(
@@ -1027,13 +1076,65 @@ export function WidgetShell() {
     setActiveCategory(ALL_CATEGORY_ID);
   }, [categories, categoriesLoaded, activeCategory]);
 
+  /**
+   * 底栏那个按钮当前是导出还是导入。
+   * 只在内存里记：重启回到「导出」，也不进设置同步（另一台设备的习惯不该盖掉这台）。
+   */
+  const [fileMode, setFileMode] = useState<"export" | "import">("export");
+
   // 导出待办
-  const handleExport = useCallback(() => {
+  const handleExport = useCallback(async () => {
     const content = generateExportContent(todos, locale);
-    void saveTxt(content).then(() => {
-      setTodoSuccess(t(locale, "toastExportSuccess"));
+    try {
+      const status = await saveTxt(content);
+      setTodoSuccess(t(locale, status === "saved" ? "toastExportSuccess" : "toastExportCancelled"));
+    } catch (e) {
+      setTodoError(String(e));
+    }
+  }, [todos, locale, setTodoSuccess, setTodoError]);
+
+  /**
+   * 从导出的 txt 导入：逐条按「编号 → 正文」认出同一条待办，命中才比时间，
+   * 文件更新才覆盖，且只覆盖文件带得动的字段（标签/颜色/置顶/循环留在本地）。
+   * 文件里没有、本地已有的待办一律不动。
+   */
+  const handleImport = useCallback(async () => {
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "Text", extensions: ["txt"] }],
     });
-  }, [todos, locale, setTodoSuccess]);
+    if (typeof path !== "string") {
+      setTodoSuccess(t(locale, "toastImportCancelled"));
+      return;
+    }
+    try {
+      const raw = await invoke<string>("read_import_txt", { path });
+      const parsed = parseTodoTxt(raw);
+      if (parsed.length === 0) {
+        setTodoSuccess(t(locale, "toastImportEmpty"));
+        return;
+      }
+      const deletedIds = await loadDeletedTodoIds();
+      const plan = planImport(parsed, todos, deletedIds);
+      for (const item of plan.inserts) await insertTodo(item);
+      for (const item of plan.updates) await updateTodo(item);
+      if (plan.inserts.length + plan.updates.length > 0) await reloadFromDb();
+      setTodoSuccess(
+        t(locale, "toastImportDone", {
+          added: plan.inserts.length,
+          updated: plan.updates.length,
+          skipped: plan.skipped,
+        }),
+      );
+    } catch (e) {
+      setTodoError(String(e));
+    }
+  }, [todos, locale, setTodoSuccess, setTodoError, reloadFromDb]);
+
+  const handleToggleFileMode = useCallback(
+    () => setFileMode((m) => (m === "export" ? "import" : "export")),
+    [],
+  );
 
   // 拖拽传感器
   const sensors = useSensors(
@@ -1064,9 +1165,9 @@ export function WidgetShell() {
       const overData = over.data.current as { type?: string; date?: number } | undefined;
 
       if (overData?.type === "day" && overData.date) {
-        // 循环待办不允许拖到日历修改日期
+        // 循环待办不允许拖到日历修改日期；备忘压根没有截止这一说
         const todo = todos.find((t) => t.id === activeId);
-        if (!todo?.isRecurring) {
+        if (!todo?.isRecurring && !todo?.isMemo) {
           setTodoDueDate(activeId, endOfDay(overData.date));
           setSelectedDate(overData.date);
         }
@@ -1206,7 +1307,10 @@ export function WidgetShell() {
                   <button
                     key={view}
                     type="button"
-                    onClick={() => setTodoView(view)}
+                    onClick={() => {
+                      lastTodoView.current = view;
+                      setTodoView(view);
+                    }}
                     className="flex-1 px-1 py-0 text-[9px] transition-colors"
                     style={{
                       color: active
@@ -1224,6 +1328,42 @@ export function WidgetShell() {
                   </button>
                 );
               })}
+            </div>
+            {/*
+              备忘：与「进行中｜已完成」并列的第三种视图。
+              外框照这一档胶囊自己的做法（同样的 p-0.5 + 淡底 + 9px 字），
+              高度自然和「已完成」那格齐平，不再顶出一条更高的边框。
+            */}
+            <div
+              className="flex shrink-0 items-center p-0.5"
+              style={{
+                background: "rgba(255,255,255,0.05)",
+                borderRadius: "5px",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setTodoView(todoView === "memo" ? lastTodoView.current : "memo")
+                }
+                aria-pressed={todoView === "memo"}
+                className="px-1 py-0 text-[9px] transition-colors"
+                style={{
+                  color:
+                    todoView === "memo"
+                      ? "var(--ln-theme-text)"
+                      : "var(--ln-theme-text-secondary)",
+                  fontWeight: todoView === "memo" ? 700 : 400,
+                  background:
+                    todoView === "memo"
+                      ? "var(--ln-theme-surface-active)"
+                      : "transparent",
+                  borderRadius: "4px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {t(locale, "viewMemo")}
+              </button>
             </div>
           </div>
 
@@ -1250,32 +1390,51 @@ export function WidgetShell() {
             </div>
           ) : null}
 
-          <TodoList
-            locale={locale}
-            todos={filteredTodos}
-            todoView={todoView}
-            sorting={sorting}
-            importanceMarkerStyle={importanceMarkerStyle}
-            selectedId={selectedId}
-            editingId={editingId}
-            emptyHint={
-              selectedDate !== null
-                ? t(locale, "emptyByDate")
-                : tagFilter !== ALL_CATEGORY_ID
-                  ? t(locale, "catEmpty")
-                  : t(locale, "emptyHint")
-            }
-            onSelect={handleSelect}
-            onStartEdit={handleStartEdit}
-            onStartSort={handleStartSort}
-            onContextMenu={handleContextMenu}
-            onChangeText={updateTodoText}
-            onEndEdit={handleEndEdit}
-            onToggleCompleted={toggleCompleted}
-            categoryChipById={
-              tagsEnabled && tagFilter === ALL_CATEGORY_ID ? categoryChipById : null
-            }
-          />
+          <div className="flex min-h-0 flex-1 flex-row overflow-hidden">
+            {/*
+              左缘这列竖向色块三个视图都有：一块代表一个标签，最上面是「全部」，
+              顺序与标签按钮完全一致，点的也是同一个筛选状态。
+              标签开关关掉时整列消失，面板回到没有标签那一版的样子。
+            */}
+            {tagsEnabled ? (
+              <TagColorRail
+                items={railItems}
+                colors={railColors}
+                activeId={tagFilter}
+                countById={railCountById}
+                onSelect={setActiveCategory}
+              />
+            ) : null}
+            <TodoList
+              locale={locale}
+              todos={filteredTodos}
+              todoView={todoView}
+              sorting={sorting}
+              importanceMarkerStyle={importanceMarkerStyle}
+              selectedId={selectedId}
+              editingId={editingId}
+              emptyHint={
+                selectedDate !== null
+                  ? t(locale, "emptyByDate")
+                  : tagFilter !== ALL_CATEGORY_ID
+                    ? t(locale, "catEmpty")
+                    : t(locale, "emptyHint")
+              }
+              onSelect={handleSelect}
+              onStartEdit={handleStartEdit}
+              onStartSort={handleStartSort}
+              onContextMenu={handleContextMenu}
+              onChangeText={updateTodoText}
+              onEndEdit={handleEndEdit}
+              onToggleCompleted={toggleCompleted}
+              onToggleDesk={toggleDeskById}
+              categoryChipById={
+                tagsEnabled && (tagFilter === ALL_CATEGORY_ID || todoView === "memo")
+                  ? categoryChipById
+                  : null
+              }
+            />
+          </div>
           </div>
 
           {/* 拖拽预览：显示待办内容 */}
@@ -1293,6 +1452,9 @@ export function WidgetShell() {
           clearCompletedDisabled={completedCount === 0}
           onAdd={handleAddWithDate}
           onExport={handleExport}
+          onImport={handleImport}
+          fileMode={fileMode}
+          onToggleFileMode={handleToggleFileMode}
           onClearClick={() => setConfirmClear(true)}
           opacity={panelOpacity}
         />
@@ -1321,6 +1483,10 @@ export function WidgetShell() {
           onSetContentFontSize={setContentFontSize}
           contentFontFamily={contentFontFamily}
           onSetContentFontFamily={setContentFontFamily}
+          memoFontSize={memoFontSize}
+          onSetMemoFontSize={setMemoFontSize}
+          memoFontFamily={memoFontFamily}
+          onSetMemoFontFamily={setMemoFontFamily}
           importanceMarkerStyle={importanceMarkerStyle}
           onSetImportanceMarkerStyle={setImportanceMarkerStyle}
           tagsEnabled={tagsEnabled}
@@ -1353,6 +1519,7 @@ export function WidgetShell() {
           x={menu.x}
           y={menu.y}
           completed={menuTodo.completed}
+          isMemo={!!menuTodo.isMemo}
           pinned={menuTodo.pinned}
           dueDate={menuTodo.dueDate}
           isRecurring={menuTodo.isRecurring}

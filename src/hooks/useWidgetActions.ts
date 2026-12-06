@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import type { TodoColorId, RecurrenceType } from "@/types/todo";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
@@ -35,6 +36,7 @@ export function useWidgetActions(locale: Locale) {
   const duplicateTodo = useTodoStore((s) => s.duplicateTodo);
   const commitTodoEdit = useTodoStore((s) => s.commitTodoEdit);
   const setSuccess = useTodoStore((s) => s.setSuccess);
+  const setError = useTodoStore((s) => s.setError);
 
   // ── 本地 UI 状态 ──
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -58,8 +60,9 @@ export function useWidgetActions(locale: Locale) {
   );
 
   // ── 操作回调 ──
-  const handleAdd = useCallback((dueDate?: number, categoryId?: string) => {
-    const id = addTodo(categoryId);
+  // 第三个参数 memo：备忘视图里新建的是备忘（没有完成框、不参与提醒）
+  const handleAdd = useCallback((dueDate?: number, categoryId?: string, memo?: boolean) => {
+    const id = addTodo(categoryId, memo ? { memo: true } : undefined);
     setSelectedId(id);
     setEditingId(id);
     if (dueDate !== undefined && dueDate > 0) {
@@ -197,7 +200,25 @@ export function useWidgetActions(locale: Locale) {
         setCopyToPickerFor(menuTodo.id);
       },
     }),
-    [menuTodo, togglePinned, toggleCompleted, setTodoColor, setTodoCategory, addCategory, setTodoDueDate, setTodoRecurrence],
+    [menuTodo, togglePinned, toggleCompleted, setTodoColor, setTodoCategory, addCategory, setTodoDueDate, setTodoRecurrence, setError],
+  );
+
+  /*
+    钉到桌面 / 从桌面取下：desk_pinned 这一列由 Rust 写（纸的位置也在它那边），
+    写完它广播 todos-updated，面板重读库就能看到这个开关变了。
+    入口是行右上角那颗图钉（右键菜单里那条按用户要求撤掉了）。
+    失败走同一条提示通道，不能按了没动静。
+  */
+  const toggleDeskById = useCallback(
+    (id: string) => {
+      const row = todos.find((x) => x.id === id);
+      if (!row) return;
+      invoke(row.deskPinned ? "unpin_desk_note" : "pin_desk_note", { todoId: id }).catch((e) => {
+        console.error("[LiteNote] 桌面便笺操作失败:", e);
+        setError(`便笺操作失败: ${e instanceof Error ? e.message : String(e)}`);
+      });
+    },
+    [todos, setError],
   );
 
   return {
@@ -251,5 +272,6 @@ export function useWidgetActions(locale: Locale) {
     toggleCompleted,
     reorderTodos,
     menuActions,
+    toggleDeskById,
   };
 }

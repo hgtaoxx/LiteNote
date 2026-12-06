@@ -23,7 +23,8 @@ export type ShortcutKey =
   | "shortcutToggleWindow"
   | "shortcutFocusMode"
   | "shortcutWindowLock"
-  | "shortcutDesktopPin";
+  | "shortcutDesktopPin"
+  | "shortcutNotesUnlock";
 
 /** 所有设置项的默认值，作为唯一真实来源 */
 export const DEFAULT_SETTINGS = {
@@ -34,6 +35,10 @@ export const DEFAULT_SETTINGS = {
   contentFontSize: 14,
   /** 内容（待办正文）字体 —— 界面固定使用默认字体，不跟随 */
   contentFontFamily: "system" as ContentFontId,
+  /** 备忘正文字号 px：与待办分开设置，互不影响 */
+  memoFontSize: 14,
+  /** 备忘正文字体：与待办分开设置 */
+  memoFontFamily: "system" as ContentFontId,
   /** true：正文开头六字渐变；false：左侧彩色圆点 */
   importanceMarkerStyle: true,
   /** true：显示标签筛选、标签标记与右键归类；false：完全回到无标签的显示 */
@@ -62,6 +67,7 @@ export const DEFAULT_SETTINGS = {
   shortcutFocusMode: "CmdOrCtrl+Shift+F",
   shortcutWindowLock: "CmdOrCtrl+Shift+P",
   shortcutDesktopPin: "CmdOrCtrl+Shift+D",
+  shortcutNotesUnlock: "CmdOrCtrl+Shift+U",
   // WebDAV 同步（密码不在此处，由 Rust 端加密存储）
   webdavEnabled: false,
   webdavUrl: "",
@@ -81,6 +87,8 @@ export interface AppSettings {
   readonly weekCalendarCollapsed: boolean;
   readonly contentFontSize: number;
   readonly contentFontFamily: ContentFontId;
+  readonly memoFontSize: number;
+  readonly memoFontFamily: ContentFontId;
   readonly importanceMarkerStyle: boolean;
   readonly tagsEnabled: boolean;
   readonly panelOpacity: number;
@@ -98,6 +106,7 @@ export interface AppSettings {
   readonly shortcutFocusMode: string;
   readonly shortcutWindowLock: string;
   readonly shortcutDesktopPin: string;
+  readonly shortcutNotesUnlock: string;
   readonly webdavEnabled: boolean;
   readonly webdavUrl: string;
   readonly webdavUser: string;
@@ -148,6 +157,18 @@ const EXPECTED_TODO_COLUMNS: Array<{ name: string; def: string }> = [
   { name: "recurrence_type", def: "TEXT NOT NULL DEFAULT 'none'" },
   { name: "recurrence_config", def: "TEXT NOT NULL DEFAULT ''" },
   /*
+    备忘标记：1 = 这条是备忘，不是待办。备忘与待办同表同分类，区别只在
+    「没有完成这条线」——所以所有面向待办的查询都必须带上 is_memo = 0，
+    漏一处，备忘就会混进进行中列表、标签计数、清除已完成和导出。
+  */
+  { name: "is_memo",    def: "INTEGER NOT NULL DEFAULT 0" },
+  /*
+    桌面便笺：1 = 这条要在桌面上占一张纸（一张纸一个独立窗口）。
+    只记「钉不钉」这个状态，纸的位置和大小另存 desk_note_geom 表 —— 取下纸
+    不丢几何，再钉回原来那张纸就落在原来的地方。
+  */
+  { name: "desk_pinned", def: "INTEGER NOT NULL DEFAULT 0" },
+  /*
     软删除标记。同步的合并规则是「按 id 取并集 + update_time 新者胜」，
     真删行对它是不可见的：本机删掉、云端还留着，下一轮同步就把那条塞回来了
     ——表现就是「删不掉，几分钟后又出现」。所以删除只打标记，让墓碑带着
@@ -196,6 +217,21 @@ async function initTables(db: Database): Promise<void> {
       update_time INTEGER NOT NULL DEFAULT 0,
       deleted     INTEGER NOT NULL DEFAULT 0,
       system      INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+
+  /*
+    桌面便笺纸的位置与大小，一台设备一份，不进云同步：
+    屏幕不同、显示器不同，把另一台设备的坐标搬过来只会跑到屏幕外。
+    键就是待办编号；条目删了这些行留着也无害（重新出现同编号时还能找回原位）。
+  */
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS desk_note_geom (
+      todo_id   TEXT PRIMARY KEY,
+      x         INTEGER NOT NULL DEFAULT 0,
+      y         INTEGER NOT NULL DEFAULT 0,
+      width     INTEGER NOT NULL DEFAULT 0,
+      height    INTEGER NOT NULL DEFAULT 0
     )
   `);
 
@@ -289,6 +325,8 @@ export async function loadTodos(): Promise<TodoItem[]> {
       is_recurring: number;
       recurrence_type: string;
       recurrence_config: string;
+      is_memo?: number;
+      desk_pinned?: number;
     }>
   >(
     "SELECT * FROM todos WHERE deleted = 0 ORDER BY sort_order ASC, create_time ASC, id ASC",
@@ -309,14 +347,28 @@ export async function loadTodos(): Promise<TodoItem[]> {
     isRecurring: !!(r.is_recurring ?? 0),
     recurrenceType: (r.recurrence_type ?? "none") as TodoItem["recurrenceType"],
     recurrenceConfig: r.recurrence_config ?? "",
+    isMemo: !!(r.is_memo ?? 0),
+    deskPinned: !!(r.desk_pinned ?? 0),
   }));
+}
+
+/**
+ * 本地已删除（墓碑未清）的待办 id。
+ * 导入要靠它判断「这条是不是被我删过」——删掉的东西被一次导入复活，比漏导入更糟。
+ */
+export async function loadDeletedTodoIds(): Promise<Set<string>> {
+  const db = await getDb();
+  const rows = await db.select<Array<{ id: string }>>(
+    "SELECT id FROM todos WHERE deleted = 1",
+  );
+  return new Set(rows.map((r) => r.id));
 }
 
 export async function insertTodo(item: TodoItem): Promise<void> {
   const db = await getDb();
   await db.execute(
-    `INSERT INTO todos (id,text,category_id,color_id,pinned,completed,completed_time,sort_order,create_time,update_time,due_date,reminded,is_recurring,recurrence_type,recurrence_config)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+    `INSERT INTO todos (id,text,category_id,color_id,pinned,completed,completed_time,sort_order,create_time,update_time,due_date,reminded,is_recurring,recurrence_type,recurrence_config,is_memo,desk_pinned)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
     [
       item.id,
       item.text,
@@ -333,7 +385,46 @@ export async function insertTodo(item: TodoItem): Promise<void> {
       item.isRecurring ? 1 : 0,
       item.recurrenceType,
       item.recurrenceConfig,
+      item.isMemo ? 1 : 0,
+      item.deskPinned ? 1 : 0,
     ],
+  );
+}
+
+/**
+ * 便笺纸的几何（物理像素）。只由那张纸自己的窗口读写，别的窗口不碰。
+ */
+export interface DeskNoteGeom {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export async function loadDeskNoteGeom(
+  todoId: string,
+): Promise<DeskNoteGeom | null> {
+  const db = await getDb();
+  const rows = await db.select<
+    Array<{ x: number; y: number; width: number; height: number }>
+  >("SELECT x, y, width, height FROM desk_note_geom WHERE todo_id = $1", [
+    todoId,
+  ]);
+  const r = rows[0];
+  if (!r || r.width <= 0 || r.height <= 0) return null;
+  return { x: r.x, y: r.y, width: r.width, height: r.height };
+}
+
+export async function saveDeskNoteGeom(
+  todoId: string,
+  geom: DeskNoteGeom,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO desk_note_geom (todo_id, x, y, width, height)
+     VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT(todo_id) DO UPDATE SET x=$2, y=$3, width=$4, height=$5`,
+    [todoId, geom.x, geom.y, geom.width, geom.height],
   );
 }
 
@@ -369,7 +460,7 @@ export async function removeTodo(id: string): Promise<void> {
 
 export async function clearCompletedTodos(): Promise<void> {
   const db = await getDb();
-  await db.execute("UPDATE todos SET deleted=1, update_time=$1 WHERE completed=1 AND deleted=0", [Date.now()]);
+  await db.execute("UPDATE todos SET deleted=1, update_time=$1 WHERE completed=1 AND deleted=0 AND is_memo=0", [Date.now()]);
 }
 
 // ──────────────── Category CRUD ────────────────

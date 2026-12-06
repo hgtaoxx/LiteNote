@@ -19,6 +19,7 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 mod webdav;
 mod diag;
+mod desk_notes;
 
 /// 提醒提前量（毫秒），默认 15 分钟
 const REMIND_ADVANCE_MS: i64 = 15 * 60 * 1000;
@@ -728,6 +729,9 @@ fn build_tray_menu<R: Runtime>(
         None::<&str>,
     )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
+    // 桌面便笺：钉在桌面层的纸点不动，解锁只能从这里或快捷键统一来
+    let notes_unlock_i = MenuItem::with_id(app, "tray_notes_unlock", "解锁所有便笺", true, None::<&str>)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_i = MenuItem::with_id(app, "tray_quit", "退出", true, None::<&str>)?;
     Menu::with_items(
         app,
@@ -739,6 +743,8 @@ fn build_tray_menu<R: Runtime>(
             &lock_i,
             &pin_i,
             &sep2,
+            &notes_unlock_i,
+            &sep3,
             &quit_i,
         ],
     )
@@ -844,6 +850,85 @@ fn quit_app<R: Runtime>(app: AppHandle<R>) {
 /// 原窗口过程（只装一次）；0 表示还没装
 static ORIGINAL_WNDPROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+
+/* ────────────────────────────────────────────────────────────────
+   截下「TaskbarCreated」广播：绕开上游 TAO 在主线程里的自死锁
+
+   现场（2026-11-30 16:05 那次「程序未响应」，hang-1796025902684.dmp
+   配上 target-170/release/LiteNote.pdb 读出来的栈）：
+
+       Thread 0 main
+         parking_lot::raw_mutex::RawMutex::lock_slow()   ← 在等一把锁
+         tao::...::public_window_callback_inner  event_loop.rs:2251
+
+   那一行在 tao 0.35.2 里长这样：
+
+       let window_state = subclass_input.window_state.lock();      // 不可重入的锁
+       let _ = set_skip_taskbar(window, window_state.skip_taskbar); // 跨进程 COM：ITaskbarList
+
+   外壳重建任务栏会向所有顶层窗口广播这条消息（换分辨率、插拔显示器、
+   显卡驱动复位都会触发 —— 日志同期 16:04:36 就有三条显示器驱动事件）。
+   那个 COM 调用是 STA 的，**会在本线程泵消息**：锁还抱着，同一线程的别的消息
+   就被派发进来。而我们的贴边隐藏每 160ms 就往主线程投一个改窗口位置的闭包，
+   那条闭包要 lock 的正是同一个 window_state —— 于是主线程等自己手里的锁，
+   消息循环彻底停摆，Windows 判「未响应」。
+
+   为什么 run.log 里「最后进入的操作＝（无进行中操作）」：死点在框架的窗口过程内部，
+   不经过我们任何一段打了标记的代码，所以标记是空的；这也正是这次要靠 dump + 符号才查出来的原因。
+
+   上游在 tao 0.37 已经改成「先取值、放锁、再调 COM」；升依赖要连着动
+   tauri / tauri-runtime-wry，而本项目的钉桌面与鼠标穿透全靠 TAO 缓存窗口样式的具体行为，
+   风险远大于收益。所以这里在我们的拦截窗口过程里把这条广播截下来，不让 TAO 走它那段，
+   改由**非主线程**补做一次 set_skip_taskbar —— TAO 的 Window::set_skip_taskbar
+   是先释放状态锁再调 COM（window.rs:1009 那一行是临时量），不存在重入。
+   ──────────────────────────────────────────────────────────────── */
+
+/// 窗口过程拿不到参数，主线程要用的应用句柄只能存全局
+#[cfg(windows)]
+static APP_FOR_WNDPROC: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// 广播消息号（同一字符串每次注册都返回同一个 id；返回 0 表示注册失败）
+#[cfg(windows)]
+fn taskbar_restart_id() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let name: Vec<u16> = "TaskbarCreated"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    })
+}
+
+/// 任务栏被外壳重建之后，重新把挂件和提醒弹窗从任务栏摘掉（错过这条就会重新出现在任务栏上）
+#[cfg(windows)]
+fn resync_skip_taskbar() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let Some(app) = APP_FOR_WNDPROC.get().cloned() else {
+        return;
+    };
+    // 广播是逐个窗口发的，一次重建只补做一次
+    if BUSY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        // 等新任务栏建好再调，早了没有落点
+        std::thread::sleep(Duration::from_millis(400));
+        for (label, win) in app.webview_windows() {
+            if label == "main"
+                || label.starts_with("reminder-")
+                || label.starts_with(desk_notes::LABEL_PREFIX)
+            {
+                let _ = win.set_skip_taskbar(true);
+            }
+        }
+        diag::log_line("外壳任务栏重建：已在非主线程补挂「不在任务栏显示」，主线程未被阻塞");
+        BUSY.store(false, Ordering::Relaxed);
+    });
+}
+
 /// 当前是否处于「锁定」：由 apply_window_lock_effects 更新
 static WINDOW_LOCKED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -863,6 +948,13 @@ unsafe extern "system" fn lock_wndproc(
     // 锁定时：整个窗口都算「客户区」→ 拖不动、拉不动、也不弹系统菜单
     if msg == WM_NCHITTEST && WINDOW_LOCKED.load(Ordering::Relaxed) {
         return HTCLIENT as isize;
+    }
+
+    // 「外壳任务栏重建」广播绝不能转给 TAO —— 见上面那段注释，它会当场把主线程锁死
+    let restart = taskbar_restart_id();
+    if restart != 0 && msg == restart {
+        resync_skip_taskbar();
+        return 0;
     }
 
     let prev = ORIGINAL_WNDPROC.load(Ordering::Relaxed);
@@ -1750,6 +1842,45 @@ fn update_shortcuts(app: AppHandle) -> Result<(), String> {
     register_all_shortcuts(&app)
 }
 
+/// 读导入用的 txt。
+///
+/// 为什么在 Rust 侧读：前端读文件得把 fs 权限放开到用户能选到的任何目录，
+/// 而「另存为/打开」对话框挑出来的路径本来就在应用沙箱之外。
+/// 这里把口子收到最小：只认 .txt、只认普通文件、限 10MB、必须 UTF-8。
+#[tauri::command]
+fn read_import_txt(path: String) -> Result<String, String> {
+    use std::fs;
+    use std::path::Path;
+
+    let p = Path::new(&path);
+    let is_txt = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("txt"))
+        .unwrap_or(false);
+    if !is_txt {
+        return Err("只能导入 .txt 文件".to_string());
+    }
+
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+    let meta = fs::metadata(p).map_err(|e| format!("读取文件失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("选中的不是文件".to_string());
+    }
+    if meta.len() > MAX_BYTES {
+        return Err("文件超过 10MB，不像待办导出文件".to_string());
+    }
+
+    let bytes = fs::read(p).map_err(|e| format!("读取文件失败: {e}"))?;
+    let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        &bytes[..]
+    };
+    String::from_utf8(body.to_vec())
+        .map_err(|_| "文件不是 UTF-8 编码，请用记事本另存为 UTF-8 后重试".to_string())
+}
+
 pub(crate) fn apply_synced_settings<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     apply_window_lock_effects(app);
     let _ = sync_desktop_pin(app);
@@ -1766,7 +1897,8 @@ pub(crate) fn apply_synced_settings<R: Runtime>(app: &AppHandle<R>) -> Result<()
         let height = read_setting_string_app(app, "fullWindowHeight", "620")
             .parse::<f64>()
             .unwrap_or(620.0);
-        if (200.0..=720.0).contains(&width) && (300.0..=1240.0).contains(&height) {
+        // 宽度下限与前端 MIN_PANEL_WIDTH 一致：比这更窄，筛选行就要叠字
+        if (320.0..=720.0).contains(&width) && (300.0..=1240.0).contains(&height) {
             let window_app = app.clone();
             app.run_on_main_thread(move || {
                 if let Some(window) = window_app.get_webview_window("main") {
@@ -1824,21 +1956,24 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
     const D_FOCUS: &str = "CmdOrCtrl+Shift+F";
     const D_LOCK: &str = "CmdOrCtrl+Shift+P";
     const D_DESKTOP_PIN: &str = "CmdOrCtrl+Shift+D";
+    const D_NOTES_UNLOCK: &str = "CmdOrCtrl+Shift+U";
 
     let _op_sc = diag::op(diag::OP_SHORTCUTS);
-    let (toggle_window, toggle_focus, toggle_lock, toggle_pin) = match litenote_db_path(app) {
+    let (toggle_window, toggle_focus, toggle_lock, toggle_pin, notes_unlock) = match litenote_db_path(app) {
         Some(db_path) if db_path.exists() => match Connection::open(&db_path) {
             Ok(conn) => (
                 read_setting_string(&conn, "shortcutToggleWindow", D_TOGGLE_WINDOW),
                 read_setting_string(&conn, "shortcutFocusMode", D_FOCUS),
                 read_setting_string(&conn, "shortcutWindowLock", D_LOCK),
                 read_setting_string(&conn, "shortcutDesktopPin", D_DESKTOP_PIN),
+                read_setting_string(&conn, "shortcutNotesUnlock", D_NOTES_UNLOCK),
             ),
             Err(_) => (
                 D_TOGGLE_WINDOW.to_string(),
                 D_FOCUS.to_string(),
                 D_LOCK.to_string(),
                 D_DESKTOP_PIN.to_string(),
+                D_NOTES_UNLOCK.to_string(),
             ),
         },
         _ => (
@@ -1846,6 +1981,7 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
             D_FOCUS.to_string(),
             D_LOCK.to_string(),
             D_DESKTOP_PIN.to_string(),
+            D_NOTES_UNLOCK.to_string(),
         ),
     };
 
@@ -1901,6 +2037,20 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
             },
         ) {
             errors.push(format!("{toggle_pin}: {e}"));
+        }
+    }
+
+    if !notes_unlock.is_empty() {
+        // 便笺钉在桌面层之后键鼠穿透、纸上点不动，解锁只能靠这一条和托盘
+        if let Err(e) = app.global_shortcut().on_shortcut(
+            notes_unlock.as_str(),
+            move |app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    let _ = desk_notes::unlock_all(app);
+                }
+            },
+        ) {
+            errors.push(format!("{notes_unlock}: {e}"));
         }
     }
 
@@ -2180,6 +2330,13 @@ pub fn run() {
             set_widget_position,
             quit_app,
             update_shortcuts,
+            read_import_txt,
+            desk_notes::pin_desk_note,
+            desk_notes::unpin_desk_note,
+            desk_notes::set_desk_note_skin,
+            desk_notes::set_desk_note_pin,
+            desk_notes::unlock_all_desk_notes,
+            desk_notes::restore_desk_notes,
             webdav::webdav_set_config,
             webdav::webdav_get_config,
             webdav::webdav_test,
@@ -2207,8 +2364,12 @@ pub fn run() {
         .setup(|app| {
             // 小部件模式：Windows 不在任务栏显示；macOS 不在 Dock 显示（仅托盘）
             #[cfg(target_os = "windows")]
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_skip_taskbar(true);
+            {
+                // 窗口过程里要补挂这个状态，先把句柄存下来（见 taskbar_restart_id 上方注释）
+                let _ = APP_FOR_WNDPROC.set(app.handle().clone());
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_skip_taskbar(true);
+                }
             }
 
             if let Some(window) = app.get_webview_window("main") {
@@ -2263,6 +2424,9 @@ pub fn run() {
                     }
                     "tray_desktop_pin" => {
                         let _ = toggle_desktop_pin(app);
+                    }
+                    "tray_notes_unlock" => {
+                        let _ = desk_notes::unlock_all(app);
                     }
                     _ => {}
                 })
@@ -2426,5 +2590,76 @@ mod recurrence_tests {
     #[test]
     fn remind_lead_is_applied_once() {
         assert_eq!(REMIND_ADVANCE_MS, 15 * 60 * 1000);
+    }
+}
+
+#[cfg(test)]
+mod import_txt_tests {
+    use super::read_import_txt;
+    use std::fs;
+
+    fn temp_named(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("litenote-probe-{name}"));
+        fs::write(&path, bytes).expect("写入临时文件失败");
+        path
+    }
+
+    fn read(path: &std::path::Path) -> Result<String, String> {
+        read_import_txt(path.to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn only_txt_files_are_accepted() {
+        let p = temp_named("import.json", b"{}");
+        let err = read(&p).unwrap_err();
+        assert!(err.contains(".txt"), "报错要点名扩展名: {err}");
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn bom_is_stripped_and_text_kept() {
+        let p = temp_named("import-bom.txt", "\u{feff}内容：写周报\n".as_bytes());
+        assert_eq!(read(&p).unwrap(), "内容：写周报\n");
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn non_utf8_reports_encoding_error() {
+        // GBK 的「你好」：不是合法 UTF-8，必须说清是编码问题而不是「没有待办」
+        let p = temp_named("import-gbk.txt", &[0xC4, 0xE3, 0xBA, 0xC3]);
+        let err = read(&p).unwrap_err();
+        assert!(err.contains("UTF-8"), "要提示编码: {err}");
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn missing_file_is_reported_not_panicked() {
+        let p = std::env::temp_dir().join("litenote-probe-does-not-exist.txt");
+        let err = read(&p).unwrap_err();
+        assert!(err.contains("读取文件失败"), "要说明读不了: {err}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod taskbar_restart_tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_created_message_is_registered() {
+        // 拿不到消息号，窗口过程就截不住这条广播
+        let id = taskbar_restart_id();
+        assert!(id >= 0xC000 && id <= 0xFFFF, "注册消息号应落在系统保留区间: {id:#X}");
+        assert_eq!(id, taskbar_restart_id(), "每次注册要拿到同一个号");
+    }
+
+    #[test]
+    fn wide_registration_matches_the_ansi_id_tao_uses() {
+        // TAO 是用 ANSI 版注册同一条广播的，两个号必须是同一个，否则截不到
+        use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageA;
+        let ansi = unsafe {
+            RegisterWindowMessageA(b"TaskbarCreated\0".as_ptr() as *const _)
+        };
+        assert!(ansi > 0, "ANSI 版注册要成功: {ansi}");
+        assert_eq!(taskbar_restart_id(), ansi, "宽字符与 ANSI 注册到同一条广播");
     }
 }

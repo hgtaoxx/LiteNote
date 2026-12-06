@@ -32,6 +32,8 @@ interface TodoContextMenuProps {
   x: number;
   y: number;
   completed: boolean;
+  /** 备忘：没有重要性色板、没有截止/复发、也没有「完成」这一说 */
+  isMemo: boolean;
   pinned: boolean;
   dueDate: number;
   isRecurring: boolean;
@@ -63,6 +65,7 @@ export function TodoContextMenu({
   x,
   y,
   completed,
+  isMemo,
   pinned,
   dueDate,
   isRecurring,
@@ -265,7 +268,8 @@ export function TodoContextMenu({
           </div>
           ) : null}
 
-          {/* 重要性程度：直接平铺，不再收进子页 */}
+          {/* 重要性程度：直接平铺，不再收进子页（备忘没有这一档） */}
+          {!isMemo ? (
           <div className="border-t border-[var(--ln-theme-border)] py-1">
             <div className="px-2.5 py-1 text-[var(--ln-theme-text-secondary)]" style={{ fontSize: 11 }}>
               {mk("menuColor")}
@@ -290,8 +294,9 @@ export function TodoContextMenu({
               ))}
             </div>
           </div>
+          ) : null}
 
-          {!completed ? (
+          {!completed && !isMemo ? (
             <>
               {!isRecurring ? (
                 <button
@@ -331,7 +336,7 @@ export function TodoContextMenu({
             <button type="button" className={item} role="menuitem" onClick={() => { onDelete(); onClose(); }}>
               {mk("menuDelete")}
             </button>
-            {!isRecurring || !completed ? (
+            {!isMemo && (!isRecurring || !completed) ? (
               <button type="button" className={item} role="menuitem" onClick={() => { onToggleDone(); onClose(); }}>
                 {/* 完成即终结（循环规则一并清掉），所以不再区分「本轮」 */}
                 {completed ? mk("menuUndone") : mk("menuDone")}

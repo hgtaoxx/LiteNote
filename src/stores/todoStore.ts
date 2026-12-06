@@ -29,7 +29,8 @@ export interface TodoStoreState {
 export interface TodoStoreActions {
   init: () => Promise<void>;
   reloadFromDb: () => Promise<void>;
-  addTodo: (categoryId?: string) => string;
+  /** opts.memo = true 时新建的是一条备忘（没有完成框、不参与提醒） */
+  addTodo: (categoryId?: string, opts?: { memo?: boolean }) => string;
   /** 实时更新文本（仅内存，不写 DB） */
   updateTodoText: (id: string, text: string) => void;
   /** 提交编辑（blur / Enter 时调用）：写 DB */
@@ -56,6 +57,8 @@ export interface TodoStoreActions {
   clearError: () => void;
   /** 设置操作成功提示 */
   setSuccess: (msg: string) => void;
+  /** 主动报一次错误（导入/导出这类非 DB 流程的失败也走同一条提示通道） */
+  setError: (msg: string) => void;
   clearSuccess: () => void;
 }
 
@@ -92,6 +95,7 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
     clearError: () => set({ lastError: null }),
     clearSuccess: () => set({ lastSuccess: null }),
     setSuccess: (msg) => set({ lastSuccess: msg }),
+    setError: (msg) => set({ lastError: msg }),
 
     init: async () => {
       const todos = await loadTodos();
@@ -106,7 +110,7 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
 
     // ── Todo 操作（乐观更新：同步改 state，异步写 DB） ──
 
-    addTodo: (categoryId) => {
+    addTodo: (categoryId, opts) => {
       const now = Date.now();
       const id = crypto.randomUUID();
       const item: TodoItem = {
@@ -125,6 +129,9 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
         isRecurring: false,
         recurrenceType: "none",
         recurrenceConfig: "",
+        isMemo: !!opts?.memo,
+        // 新建时不占桌面纸：钉是之后的动作
+        deskPinned: false,
       };
       set((s) => ({ todos: [...s.todos, item] }));
       dbWrite(
@@ -360,8 +367,16 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
 
     reorderTodos: (fromId, toId, categoryId) => {
       const { todos } = get();
-      const active = todos.filter((x) => !x.completed);
-      const completed = todos.filter((x) => x.completed);
+      /**
+       * 备忘与待办同表、也共用 sort_order：拖的是哪一类，就只在那一类内部换位。
+       * 混在一起重排会把两类的序号互相打乱 —— 在备忘里拖一下，待办的顺序也跟着变
+       * （屏幕上一条都没动，看不出来），反之同理。
+       */
+      const asMemo = todos.find((x) => x.id === fromId)?.isMemo === true;
+      const sameKind = (x: TodoItem) => !!x.isMemo === asMemo;
+      const active = todos.filter((x) => !x.completed && sameKind(x));
+      /** 另一类 + 已完成：这次只当背景，一个序号都不改 */
+      const untouched = todos.filter((x) => x.completed || !sameKind(x));
       const scoped = categoryId
         ? active.filter((x) => x.categoryId === categoryId)
         : active;
@@ -388,7 +403,7 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
           updateTime: todo.sortOrder === sortOrder ? todo.updateTime : now,
         };
       });
-      const nextTodos = [...updated, ...completed];
+      const nextTodos = [...updated, ...untouched];
 
       set({ todos: nextTodos });
 
@@ -426,6 +441,10 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
         isRecurring: false,
         recurrenceType: "none",
         recurrenceConfig: "",
+        // 复制备忘出来的还是备忘，不能变成待办
+        isMemo: original.isMemo,
+        // 复制出来的不自动占一张纸，否则桌面会叠出一堆一模一样的便笺
+        deskPinned: false,
       };
 
       // 插入到原条目后方，并只在同一分类内重排。

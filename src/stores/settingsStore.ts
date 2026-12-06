@@ -22,6 +22,10 @@ export interface SettingsState {
   contentFontSize: number;
   /** 内容（待办正文）字体 */
   contentFontFamily: ContentFontId;
+  /** 备忘正文字号 px：与待办各调各的 */
+  memoFontSize: number;
+  /** 备忘正文字体 */
+  memoFontFamily: ContentFontId;
   /** 重要程度标记：true 为六字渐变，false 为旧式彩色圆点 */
   importanceMarkerStyle: boolean;
   /** 标签：true 显示标签筛选/标记/右键归类，false 全部隐藏 */
@@ -45,6 +49,8 @@ export interface SettingsState {
   shortcutFocusMode: string;
   shortcutWindowLock: string;
   shortcutDesktopPin: string;
+  /** 解锁所有便笺（把钉在桌面层的纸摘回来） */
+  shortcutNotesUnlock: string;
   initialized: boolean;
   /** 最近一次 DB 写入错误信息，供 UI 展示 */
   lastError: string | null;
@@ -60,6 +66,8 @@ export interface SettingsActions {
   setWindowLocked: (v: boolean) => void;
   setContentFontSize: (v: number) => void;
   setContentFontFamily: (v: ContentFontId) => void;
+  setMemoFontSize: (v: number) => void;
+  setMemoFontFamily: (v: ContentFontId) => void;
   setImportanceMarkerStyle: (v: boolean) => void;
   setTagsEnabled: (v: boolean) => void;
   setAutoStart: (v: boolean) => void;
@@ -266,6 +274,31 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
       dbWrite(
         saveSetting("contentFontFamily", v),
         "saveSetting(contentFontFamily)",
+        (msg) => set({ lastError: msg }),
+        emitSettingsChanged,
+      );
+    },
+
+    // 备忘字号：与待办同一档距（半档）与同一范围，只是各存各的
+    setMemoFontSize: (v) => {
+      const val = Math.min(
+        CONTENT_FONT_SIZE_MAX,
+        Math.max(CONTENT_FONT_SIZE_MIN, Math.round(v * 2) / 2),
+      );
+      set({ memoFontSize: val });
+      dbWrite(
+        saveSetting("memoFontSize", val),
+        "saveSetting(memoFontSize)",
+        (msg) => set({ lastError: msg }),
+        emitSettingsChanged,
+      );
+    },
+
+    setMemoFontFamily: (v) => {
+      set({ memoFontFamily: v });
+      dbWrite(
+        saveSetting("memoFontFamily", v),
+        "saveSetting(memoFontFamily)",
         (msg) => set({ lastError: msg }),
         emitSettingsChanged,
       );

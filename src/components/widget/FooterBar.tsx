@@ -6,6 +6,10 @@ interface FooterBarProps {
   locale: Locale;
   onAdd: () => void;
   onExport: () => void;
+  onImport: () => void;
+  /** 底栏那个按钮当前的模式：左键执行、右键切换 */
+  fileMode: "export" | "import";
+  onToggleFileMode: () => void;
   onClearClick: () => void;
   /** 无已完成项时禁用清除按钮 */
   clearCompletedDisabled?: boolean;
@@ -17,6 +21,9 @@ export function FooterBar({
   locale,
   onAdd,
   onExport,
+  onImport,
+  fileMode,
+  onToggleFileMode,
   onClearClick,
   clearCompletedDisabled = false,
   opacity = 1,
@@ -93,8 +100,13 @@ export function FooterBar({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            title={mk("footerExportTooltip")}
-            onClick={onExport}
+            title={fileMode === "export" ? mk("footerExportTooltip") : mk("footerImportTooltip")}
+            onClick={fileMode === "export" ? onExport : onImport}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleFileMode();
+            }}
             className={btnActive}
             style={btnStyle}
           >
@@ -106,12 +118,13 @@ export function FooterBar({
               aria-hidden
             >
               <path
-                d="M12 3v12M8 11l4 4 4-4"
+                d={fileMode === "export" ? "M12 3v12M8 11l4 4 4-4" : "M12 15V3M8 7l4-4 4 4"}
                 stroke="currentColor"
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
+              {/* 托盘保持同一个形状，只翻箭头：两个模式一眼看出是同一个入口 */}
               <path
                 d="M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"
                 stroke="currentColor"
@@ -119,7 +132,7 @@ export function FooterBar({
                 strokeLinecap="round"
               />
             </svg>
-            {mk("footerExport")}
+            {fileMode === "export" ? mk("footerExport") : mk("footerImport")}
           </button>
           <button
             type="button"
